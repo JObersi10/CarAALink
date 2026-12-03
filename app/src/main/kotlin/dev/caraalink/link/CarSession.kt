@@ -51,7 +51,7 @@ class CarSession(
     // Only Mirror's own on-screen exit button calls this now (AA has none
     // of its own anymore -- see onKey() below). showHome() already stops
     // the MediaProjection for real when leaving MIRROR.
-    private fun exitToHome() = display.showHome()
+    private fun exitToHome(): Unit { display.showHome() }
 
 
     private val frameLock = Any()
@@ -781,6 +781,13 @@ class CarSession(
         private const val AA_WATCHDOG_STALL_MAX_MS = 60_000L
         private const val AA_TEARDOWN_RESTART_DELAY_MS = 1_500L
         private const val AA_SERVER_RECOVERY_RETRY_MS = 7_000L
+        // Placeholder, not tuned yet -- this periodic keyframe refresh
+        // (keyframeRefresh/keyframeRefreshTick above) isn't started/stopped
+        // anywhere yet either, just the constant it needed to compile. 5s
+        // is a guess (big enough that the IDR-is-bigger-than-a-P-frame
+        // tradeoff noted above it doesn't dominate bandwidth); needs real
+        // tuning once this is actually wired up and tested.
+        private const val KEYFRAME_REFRESH_INTERVAL_MS = 5_000L
 
         // AA's head unit server never answers again after a connection we close, so probe by bind, not connect.
         internal fun isListening(port: Int): Boolean = runCatching {
