@@ -48,6 +48,9 @@ class CarSession(
         CarHomePresentation.Tile("Settings", R.drawable.ic_tile_settings, Color.parseColor("#5F6368")) { showSettings() },
     ), onBack = { phone.back() }, onExit = ::exitToHome)
 
+    // Only Mirror's own on-screen exit button calls this now (AA has none
+    // of its own anymore -- see onKey() below). showHome() already stops
+    // the MediaProjection for real when leaving MIRROR.
     private fun exitToHome(): Unit { display.showHome() }
 
 
@@ -534,8 +537,28 @@ class CarSession(
     override fun onKey(key: Int) {
         logger.log("car key $key")
         if (key == MirrorControlChannel.KEY_HOME || key == MirrorControlChannel.KEY_BACK) {
-            display.showHome()
-            display.setStatus("Connected")
+            if (display.mode == CarDisplay.Mode.AA && key == MirrorControlChannel.KEY_BACK) {
+                // BACK while in AA: forward as AA's own hardware Back key
+                // instead of us tearing anything down -- same mechanism a
+                // real head unit's physical Back button uses (AA's
+                // InputEventIndication/ButtonEvent, cited in
+                // AaSessionProbe.sendKey()). Within-app back navigation is
+                // AA's own call to make, so CarDisplay stays in AA mode;
+                // its video just shows whatever AA does next.
+                dev.caraalink.aa.AaSessionProbe.active?.sendKey(android.view.KeyEvent.KEYCODE_BACK)
+            } else {
+                // HOME (from any mode, AA included) always lands on
+                // CarAALink's own home tile screen -- forward it to AA too
+                // first so AA's own foreground app gets a real HW Home key
+                // and can clean up/exit itself, same as a real head unit's
+                // button, but don't wait on AA's own reaction to decide
+                // what the car screen shows next.
+                if (display.mode == CarDisplay.Mode.AA) {
+                    dev.caraalink.aa.AaSessionProbe.active?.sendKey(android.view.KeyEvent.KEYCODE_HOME)
+                }
+                display.showHome()
+                display.setStatus("Connected")
+            }
         }
     }
 
@@ -600,6 +623,24 @@ class CarSession(
         if (now - lastKeyFrameRequestMs < 500) return
         lastKeyFrameRequestMs = now
         encoder?.requestKeyFrame()
+    }
+
+    // Owner's own idea, tried as asked: force a fresh full frame on a fixed
+    // schedule instead of only reactively (starvation fallback, car-side
+    // CONFIG_CAPTURE resend). Self-heals anything that drifted from a
+    // dropped/corrupted P-frame earlier in the GOP without waiting for the
+    // starvation watchdog to notice. Tradeoff to watch for: an IDR is much
+    // bigger than a P-frame, so this adds load on exactly the kind of
+    // "falling behind" moments that cause the lag it's meant to fix --
+    // if PR #24's adaptive bitrate lands, these two should be tested
+    // together, since a forced keyframe landing mid-bitrate-drop could
+    // make a bad moment worse instead of better.
+    private val keyframeRefresh = android.os.Handler(android.os.Looper.getMainLooper())
+    private val keyframeRefreshTick = object : Runnable {
+        override fun run() {
+            if (encoder != null) maybeRequestKeyFrame()
+            keyframeRefresh.postDelayed(this, KEYFRAME_REFRESH_INTERVAL_MS)
+        }
     }
 
     private val watchdog = android.os.Handler(android.os.Looper.getMainLooper())
@@ -740,6 +781,13 @@ class CarSession(
         private const val AA_WATCHDOG_STALL_MAX_MS = 60_000L
         private const val AA_TEARDOWN_RESTART_DELAY_MS = 1_500L
         private const val AA_SERVER_RECOVERY_RETRY_MS = 7_000L
+        // Placeholder, not tuned yet -- this periodic keyframe refresh
+        // (keyframeRefresh/keyframeRefreshTick above) isn't started/stopped
+        // anywhere yet either, just the constant it needed to compile. 5s
+        // is a guess (big enough that the IDR-is-bigger-than-a-P-frame
+        // tradeoff noted above it doesn't dominate bandwidth); needs real
+        // tuning once this is actually wired up and tested.
+        private const val KEYFRAME_REFRESH_INTERVAL_MS = 5_000L
 
         // AA's head unit server never answers again after a connection we close, so probe by bind, not connect.
         internal fun isListening(port: Int): Boolean = runCatching {

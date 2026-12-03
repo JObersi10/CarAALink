@@ -14,7 +14,6 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.TextView
 
 /**
  * Car-side view for a live Android Auto session: the decoded video,
@@ -41,7 +40,6 @@ class AaCarPresentation(
      */
     private val widthMargin: Int = 0,
     private val heightMargin: Int = 0,
-    private val onExit: () -> Unit,
     private val onSurface: (Surface?) -> Unit,
     private val onTouch: (pointers: List<Triple<Int, Int, Int>>, actionIndex: Int, action: Int) -> Unit,
 ) : Presentation(context, display) {
@@ -193,29 +191,12 @@ class AaCarPresentation(
             }
         }
         root.addView(area, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        // Visible, tappable "home" corner back to CarAALink's own home
-        // screen. This used to be invisible (tap-blind, long-press-only)
-        // on the theory that AA's own in-app back/exit chrome made a
-        // second one redundant -- in practice that just made the only way
-        // out of AA undiscoverable, since AA's own exit chrome is a
-        // separate thing it draws inside the video, not something that
-        // gets you back to CarAALink. Semi-transparent so it doesn't
-        // block much of AA's own UI underneath it.
-        root.addView(
-            TextView(context).apply {
-                text = "⌂"
-                textSize = 22f
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                setBackgroundColor(Color.argb(90, 0, 0, 0))
-                isClickable = true
-                setOnClickListener { onExit() }
-            },
-            FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START).apply {
-                topMargin = dp(8)
-                leftMargin = dp(8)
-            },
-        )
+        // No corner "exit" overlay here anymore -- the car's own physical
+        // Home/Back key (CarSession.onKey) now forwards as AA's own
+        // InputEventIndication key event (see AaSessionProbe.sendKey()),
+        // same mechanism a real head unit's hardware button uses, instead
+        // of us unilaterally tearing the session down from a view we drew
+        // on top of AA's own UI.
         dev.caraalink.diagnostics.PerfStats.attachHud(context, root)
         setContentView(root)
     }

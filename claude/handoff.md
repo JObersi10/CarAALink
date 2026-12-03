@@ -1,5 +1,89 @@
 # Handoff
 
+## LATEST (2026-12-03, part 2) -- AA exit button rewired to AA's own HW key, NOT YET TESTED
+
+Picked back up the long-standing "Exit button on AA doesn't work" item
+(originally filed 2026-11-09 against `CarDisplay.kt`'s home-tile exit, see
+below). Owner clarified live what each exit control should actually do:
+
+- **The car's physical Home/Back key while in AA mode** should go through
+  AA itself, not around it. Removed the custom "⌂" overlay corner button
+  CarAALink drew on top of AA's own video (`AaCarPresentation.kt`) and
+  added `AaSessionProbe.sendKey(keycode)` -- sends a real `InputReport`
+  (`INPUT_MESSAGE_INPUT_REPORT`, 32769, same message `sendTouch()` already
+  uses) with its `button_event` field populated instead of `touch_event`.
+  Cited from mrmees/open-android-auto's `docs/channels/input.md` (GPL-3.0,
+  paraphrased facts only): `InputEventIndication` field 4 is a repeated
+  `ButtonEvent` (`keycode` uint32 field 1, `is_pressed` bool field 2,
+  `meta_state` uint32 field 3) -- the same mechanism a real head unit's own
+  hardware Home/Back buttons use. `CarSession.onKey()` now sends
+  `KEYCODE_BACK` to AA and leaves `CarDisplay` in AA mode (within-app back
+  navigation is AA's own call); `KEYCODE_HOME` goes to AA too but
+  `CarDisplay` switches to CarAALink's own home tile right away either way,
+  without waiting to see what AA does with it -- owner confirmed this is
+  the wanted split ("android auto exit goes to the home for caraalink").
+  **Honest gap, not fabricated**: the doc doesn't say whether AA's own
+  HOME/BACK keycodes actually exit its foreground app or just navigate
+  within it -- that's left to gearhead to decide, nothing here asserts an
+  effect beyond "sends the real key." Not live-tested yet.
+- **CarAALink's own home-tile exit button** (`CarHomePresentation`'s own
+  `onExit`, currently wired to `::showHome` -- a real no-op since you're
+  already home, the original 2026-11-09 complaint) is explicitly supposed
+  to mean something different: owner wants pressing it to make **the car
+  exit CarbitLink's own view/UI without ending the connection** -- i.e.
+  the head unit falls back to showing whatever EasyConn/CarbitLink shows
+  natively when nothing's being mirrored to it, while the USB
+  accessory/transport stays up. **Not implemented.** Checked
+  `docs/CarbitLink-Protocol.md` for any device-to-head-unit message that
+  means "stop showing my video, go back to your own idle screen, but keep
+  the session" -- nothing like that is documented, and per `claude.md`'s
+  hard rule this isn't something to guess at. Needs either a live USB
+  capture of the real CarbitLink app's own equivalent button (if it has
+  one) or confirmation there's no such lighter-weight message and the only
+  real option is dropping the data channel. Left as the pre-existing
+  no-op for now rather than invent a message.
+- Also found live, while re-checking the ACC-blip log analysis below with
+  the owner: the owner's phone flagged "unstable USB" around that kind of
+  event, but CarbitLink's own app connected fine at the same time -- see
+  the corrected framing in the entry right below, don't treat the
+  ACC-cycling theory as settled.
+
+## LATEST (2026-12-03) -- head-unit-side log pull, owner-corrected
+
+Analyzed a head-unit-side logcat pull (Bugjaeger export, `net.easyconn`/
+`EasyConn`/`ECSDK` tags, Jancar/Autochips platform -- confirmed 100%
+head-unit-side, no CarAALink/CarSession lines anywhere in it) covering a
+real session window, 15:41:47-15:42:58.
+
+- **ACC (ignition/accessory power) blip lined up with a USB_AOA transport
+  failure cascade in this one capture** (ACC State -> 0 at 15:41:59.390 ->
+  `EC_TRANSPORT_ANDORID_USB_AOA: remote read failed for transport, try
+  n=0..6` within under a second -> transport torn down -> ACC back to 1 at
+  15:42:01.367, a ~2s blip). **Owner's own read, not settled as the real
+  cause**: the phone itself flagged "unstable USB" around this kind of
+  event, but CarbitLink's own app connected fine when opened directly --
+  likely an Android-side USB health false-positive, not an actual
+  power-cycle-induced drop. Filed as an open lead only -- don't treat "ACC
+  cuts USB power" as confirmed.
+- **This capture's mirror stream ran over `EC_TRANSPORT_ANDROID_WIFI`, not
+  USB** (`ecTransportType = EC_TRANSPORT_ANDROID_WIFI` logged continuously
+  from 15:41:49 on). **Not representative -- normal use is USB-only**
+  (owner confirmed). Don't debug against this capture's transport-layer
+  behavior as if it were the normal path.
+- **New protocol surface, not yet in `docs/CarbitLink-Protocol.md`**: once
+  the WIFI mirror disconnects (`P2CSocket onDisconnect code=-1` at
+  15:42:22.300), the head unit starts a JmDNS instance advertising/querying
+  `{mac}@Carbit-245b._raop._tcp.local.` -- an AirPlay-shaped (`_raop._tcp`)
+  mDNS service name. Owner's guess, plausible: CarbitLink's wireless-
+  CarPlay-side discovery, not relevant to our Android/AA USB path. Noted
+  for completeness, not acted on.
+- **`openTransport() failed. Retry! rt is -5`**, logged once right after
+  USB_AOA reconnects post-blip (15:42:29.629). Specific native-lib error
+  code -- worth digging into if/when native `.so` tracing happens on this.
+  Not researched yet (owner: "good for you to research over").
+- Capture just ends because ACC went off again at 15:42:55.718 (car powered
+  down) -- not a bug, explains why the log stops there.
+
 ## LATEST (2026-11-09, part 2)
 
 **Merged (PR #23):** USB reconnect was giving up permanently on the
