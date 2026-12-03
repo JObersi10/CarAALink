@@ -276,6 +276,45 @@ class AaSessionProbe(
         sendTouch(listOf(Triple(x, y, pointerId)), 0, action)
     }
 
+    /**
+     * Sends one HW key press+release on the INPUT_SOURCE channel: the same
+     * `InputReport` (`INPUT_MESSAGE_INPUT_REPORT`, 32769) sendTouch() above
+     * uses, but with its `button_event` field (4) populated instead of
+     * `touch_event` (3) -- cited from mrmees/open-android-auto's
+     * `docs/channels/input.md` (GPL-3.0, paraphrased facts only):
+     * `InputEventIndication` has "exactly one of fields 3-7 populated per
+     * message"; field 4 is a repeated `ButtonEvent` list, each with
+     * `keycode` (1, uint32), `is_pressed` (2, bool -- true=down/false=up),
+     * `meta_state` (3, uint32). [keycode] is a standard Android `KeyEvent`
+     * code (e.g. `KEYCODE_HOME`=3, `KEYCODE_BACK`=4) -- same ones a real
+     * head unit's own hardware buttons send. The doc doesn't say whether
+     * HOME/BACK specifically exit AA's foreground app or just navigate
+     * within it; that's left to AA/gearhead to decide, not asserted here.
+     * Sends down immediately followed by up, same "press and release"
+     * shape the doc describes for a normal (non-long) press.
+     */
+    fun sendKey(keycode: Int) {
+        val channel = activeChannel ?: return
+        touchExecutor.execute {
+            fun report(pressed: Boolean): ByteArray {
+                val buttonEvent = AaProtobuf.Writer()
+                    .int(1, keycode)
+                    .bool(2, pressed)
+                    .int(3, 0) // meta_state: no modifier keys held
+                    .build()
+                val buttonEvents = AaProtobuf.Writer().message(1, buttonEvent).build()
+                return AaProtobuf.Writer()
+                    .varint(1, System.nanoTime() / 1000) // timestamp (us)
+                    .message(4, buttonEvents)
+                    .build()
+            }
+            runCatching {
+                channel.sendChannelSpecific(AaServiceDiscovery.CHANNEL_INPUT_SOURCE, AaFraming.MSG_INPUT_REPORT, report(true))
+                channel.sendChannelSpecific(AaServiceDiscovery.CHANNEL_INPUT_SOURCE, AaFraming.MSG_INPUT_REPORT, report(false))
+            }.onFailure { Log.w(TAG, "sendKey failed", it) }
+        }
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) {
             Log.w(TAG, "start: already running")
