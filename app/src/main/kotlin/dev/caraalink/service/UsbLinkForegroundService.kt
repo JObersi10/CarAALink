@@ -331,6 +331,11 @@ class UsbLinkForegroundService : Service() {
             stopSelfCleanly()
             return
         }
+        // CONFIRMED LIVE (2026-12-06): a stale retry from an earlier EIO
+        // blip was never cancelled here, only overwritten in the field --
+        // its Handler callback stayed queued and fired later, tearing down
+        // a session that had since reconnected and was streaming fine.
+        transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectAttempts++
         val delayMs = TRANSPORT_RECONNECT_BASE_DELAY_MS * (1L shl (transportReconnectAttempts - 1))
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
