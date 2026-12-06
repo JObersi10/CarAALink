@@ -547,15 +547,21 @@ class CarSession(
                 // its video just shows whatever AA does next.
                 dev.caraalink.aa.AaSessionProbe.active?.sendKey(android.view.KeyEvent.KEYCODE_BACK)
             } else {
-                // HOME (from any mode, AA included) always lands on
-                // CarAALink's own home tile screen -- forward it to AA too
-                // first so AA's own foreground app gets a real HW Home key
-                // and can clean up/exit itself, same as a real head unit's
-                // button, but don't wait on AA's own reaction to decide
-                // what the car screen shows next.
-                if (display.mode == CarDisplay.Mode.AA) {
-                    dev.caraalink.aa.AaSessionProbe.active?.sendKey(android.view.KeyEvent.KEYCODE_HOME)
-                }
+                // HOME always lands on CarAALink's own home tile.
+                // REVERTED (confirmed live, 2026-12-06): sending AA a real
+                // KEYCODE_HOME here does NOT make AA cleanly exit to a
+                // launcher the way a real head unit's Home key would --
+                // gearhead's own log showed a full session bounce every
+                // time (PROJECTION_ENDED_BYEBYE_BY_CAR -> ... ->
+                // PROJECTION_MODE_ENDED, then a brand-new TLS/SSL/SDP
+                // handshake and PROJECTION_START ~1.3s later), which is
+                // exactly the "stops, loads, stops, loads, comes back"
+                // the owner saw -- most likely because we're a custom/
+                // unofficial head unit with no real AA launcher activity
+                // for gearhead to land HOME on, unlike a real OEM unit.
+                // showHome() below already ends the session correctly on
+                // our own side (see showAaSurface()'s onSurface(null));
+                // no need to also poke AA's own HOME handling to get there.
                 display.showHome()
                 display.setStatus("Connected")
             }
