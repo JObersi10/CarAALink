@@ -337,6 +337,33 @@ class UsbLinkForegroundService : Service() {
     private fun isTransportIoFailure(reason: String): Boolean =
         reason.contains("read failed", ignoreCase = true) || reason.contains("write failed", ignoreCase = true)
 
+    /**
+     * CONFIRMED LIVE (2026-12-18): Android mints a NEW [UsbAccessory] object
+     * on every physical re-enumeration, even for the same manufacturer/model
+     * -- UsbManager.openAccessory() then throws "does not match current
+     * accessory" if handed the stale object a retry runnable captured at
+     * schedule time. A reconnect scheduled after an EIO blip (which often
+     * coincides with the device briefly re-enumerating) was reusing exactly
+     * that stale reference. Re-querying UsbManager for the accessory that is
+     * ACTUALLY attached right now, by manufacturer+model, and updating
+     * [pendingAccessory] to it, is what makes the retry match what Android
+     * considers current. Falls back to the stale reference only if the
+     * accessory has genuinely vanished from the list (then openAccessory()
+     * fails with "no accessory attached", already handled downstream).
+     */
+    private fun freshestAccessory(stale: UsbAccessory): UsbAccessory {
+        val usbManager = getSystemService(UsbManager::class.java)
+        val current = usbManager.accessoryList?.firstOrNull {
+            it.manufacturer == stale.manufacturer && it.model == stale.model
+        }
+        if (current != null && current !== stale) {
+            Log.i(TAG, "freshestAccessory: UsbAccessory object changed on re-enumeration, using the current one")
+            pendingAccessory = current
+            return current
+        }
+        return current ?: stale
+    }
+
     private fun scheduleTransportReconnect() {
         val accessory = pendingAccessory ?: return
         if (transportReconnectAttempts >= MAX_TRANSPORT_RECONNECT_ATTEMPTS) {
@@ -354,7 +381,7 @@ class UsbLinkForegroundService : Service() {
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
         val runnable = Runnable {
             transportReconnectRunnable = null
-            if (!stopping) beginSession(accessory)
+            if (!stopping) beginSession(freshestAccessory(accessory))
         }
         transportReconnectRunnable = runnable
         handler.postDelayed(runnable, delayMs)
