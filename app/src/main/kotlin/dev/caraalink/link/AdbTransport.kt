@@ -153,11 +153,28 @@ class AdbTransport(
 
     fun stop(reason: String = "stopped") {
         if (!running.compareAndSet(true, false)) return
-        streams.values.toList().forEach { it.closedByRemote() }
+        val openStreams = streams.values.toList()
+        // PORTED from AuroLink (a fork independently chasing the same EIO/
+        // won't-reconnect symptoms): on a clean stop, best-effort tell the
+        // head unit's own CarbitLink stack each stream actually closed
+        // (CMD_CLSE) instead of just yanking the USB connection and letting
+        // it find out from a heartbeat timeout. Not proven here yet, but a
+        // head unit still thinking a stream is open is a plausible reason a
+        // fast reconnect right after "stopped by user" keeps failing.
+        if (reason == "stopped by user") {
+            openStreams.forEach { s -> runCatching { sendCloseBestEffort(s.localId, s.remoteId) } }
+        }
+        openStreams.forEach { it.closedByRemote() }
         conn.close()
         readThread?.interrupt()
         logger.log("Transport stopped: $reason")
         onClosed(reason)
+    }
+
+    private fun sendCloseBestEffort(localId: Int, remoteId: Int) {
+        val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(CMD_CLSE).putInt(localId).putInt(remoteId).putInt(0).putInt(0).putInt(CMD_CLSE xor -1).array()
+        synchronized(writeLock) { conn.output.write(header); conn.output.flush() }
     }
 
     /** Returns false if every attempt failed -- caller must not enter [readLoop] on that fd. */
@@ -169,7 +186,14 @@ class AdbTransport(
                 return true
             } catch (e: IOException) {
                 logger.log("zero kick attempt ${attempt + 1} failed: ${e.message}")
-                Thread.sleep(20)
+                // Same interrupt-during-sleep crash class as the settle delay
+                // above (confirmed live 2026-12-17), just a smaller window --
+                // ported alongside it rather than leaving this one in place.
+                try {
+                    Thread.sleep(20)
+                } catch (e: InterruptedException) {
+                    return false
+                }
             }
         }
         return false
@@ -191,7 +215,16 @@ class AdbTransport(
                     if (pending.size < 24) break
                     val hb = ByteBuffer.wrap(pending, 0, 24).order(ByteOrder.LITTLE_ENDIAN)
                     val len = hb.getInt(12)
-                    if (len < 0 || pending.size < 24 + len) break
+                    // PORTED from AuroLink: a corrupt/desynced stream could
+                    // carry a huge or negative length field here -- bounding
+                    // it against MAX_ADB_PAYLOAD and resyncing byte-by-byte
+                    // instead of just waiting (forever) for that many bytes
+                    // to arrive avoids an effectively permanent wedge.
+                    if (len < 0 || len > MAX_ADB_PAYLOAD) {
+                        pending = pending.copyOfRange(1, pending.size)
+                        continue
+                    }
+                    if (pending.size < 24 + len) break
                     val payload = pending.copyOfRange(24, 24 + len)
                     handlePacket(hb.getInt(0), hb.getInt(4), hb.getInt(8), payload)
                     pending = pending.copyOfRange(24 + len, pending.size)
@@ -211,8 +244,10 @@ class AdbTransport(
             CMD_CNXN -> {
                 // Values per libjadbd TransportBase::handleConn (claude/roadmap.md).
                 val isNew = (arg0 == VERSION || arg0 == VERSION_SKIP_CHECKSUM) && arg1 != 0x1000
-                maxData = if (isNew) arg1 else 4096
-                logger.log("CNXN from head unit v=0x${Integer.toHexString(arg0)} maxdata=$arg1 '${ascii(payload)}'")
+                // PORTED from AuroLink: bound a head-unit-supplied maxdata
+                // instead of trusting it verbatim.
+                maxData = if (isNew && arg1 > 0) arg1.coerceIn(4096, MAX_ADB_PAYLOAD) else 4096
+                logger.log("CNXN from head unit v=0x${Integer.toHexString(arg0)} maxdata=$arg1 (using $maxData) '${ascii(payload)}'")
                 // Old streams belong to the previous connection.
                 streams.values.toList().forEach { it.closedByRemote() }
                 sendPacket(CMD_CNXN, if (isNew) VERSION_SKIP_CHECKSUM else VERSION, maxData, BANNER)
@@ -229,7 +264,15 @@ class AdbTransport(
                 streams[stream.localId] = stream
                 logger.log("OPEN '$service' remote=$arg0 -> local=${stream.localId}")
                 sendPacket(CMD_OKAY, stream.localId, arg0, EMPTY)
-                handler.onOpen(stream)
+                // PORTED from AuroLink: onData's handler call was already
+                // guarded against a throwing handler taking down the whole
+                // read loop (and with it the transport) -- onOpen's wasn't.
+                try {
+                    handler.onOpen(stream)
+                } catch (e: Exception) {
+                    Log.e(TAG, "handler onOpen for $service threw", e)
+                    logger.log("handler $service onOpen threw: $e")
+                }
             }
             CMD_WRTE -> {
                 val stream = streams[arg1]
@@ -258,25 +301,40 @@ class AdbTransport(
     }
 
     private fun sendPacket(cmd: Int, arg0: Int, arg1: Int, payload: ByteArray) {
+        // PORTED from AuroLink: skip writing once stop() is already underway
+        // instead of racing conn.close() on another thread.
+        if (!running.get()) return
         val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(cmd).putInt(arg0).putInt(arg1).putInt(payload.size)
             .putInt(payload.sumOf { it.toInt() and 0xFF })
             .putInt(cmd xor -1).array()
         try {
             synchronized(writeLock) {
+                if (!running.get()) return
                 conn.output.write(header)
                 if (payload.isNotEmpty()) conn.output.write(payload)
                 conn.output.flush()
             }
         } catch (e: IOException) {
+            if (!running.get()) return
             logger.log("write failed: ${e.message}")
             Thread { stop("write failed: ${e.message}") }.start()
         }
     }
 
+    // PORTED from AuroLink: the magic-only check could resync onto a byte
+    // offset that happens to satisfy `magic == cmd xor -1` by chance but
+    // isn't a real ADB command, or carries a garbage length -- checking the
+    // command against the known set and bounding the length makes a false
+    // resync much less likely.
     private fun headerValid(b: ByteArray): Boolean {
         val bb = ByteBuffer.wrap(b, 0, 24).order(ByteOrder.LITTLE_ENDIAN)
-        return bb.getInt(20) == bb.getInt(0) xor -1
+        val cmd = bb.getInt(0)
+        val len = bb.getInt(12)
+        val magic = bb.getInt(20)
+        if (magic != (cmd xor -1)) return false
+        if (len < 0 || len > MAX_ADB_PAYLOAD) return false
+        return cmd == CMD_CNXN || cmd == CMD_OPEN || cmd == CMD_OKAY || cmd == CMD_CLSE || cmd == CMD_WRTE || cmd == CMD_AUTH
     }
 
     private fun ascii(b: ByteArray) = String(b, Charsets.US_ASCII)
@@ -285,6 +343,10 @@ class AdbTransport(
         private const val TAG = "AdbTransport"
         private const val VERSION = 0x01000000
         private const val VERSION_SKIP_CHECKSUM = 0x01000001
+        // PORTED from AuroLink: a cap on a single ADB frame's payload, so a
+        // corrupt/desynced length field can't make readLoop wait forever for
+        // (or try to allocate) an effectively unbounded amount of data.
+        private const val MAX_ADB_PAYLOAD = 2 * 1024 * 1024
         private val EMPTY = ByteArray(0)
         private val BANNER = "device::ro.product.name=jadbd".toByteArray(Charsets.US_ASCII)
 
@@ -294,5 +356,6 @@ class AdbTransport(
         val CMD_OKAY = cmd("OKAY")
         val CMD_CLSE = cmd("CLSE")
         val CMD_WRTE = cmd("WRTE")
+        val CMD_AUTH = cmd("AUTH")
     }
 }

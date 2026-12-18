@@ -65,7 +65,20 @@ class UsbLinkForegroundService : Service() {
     private var transportReconnectRunnable: Runnable? = null
     private var stopping = false
 
-    private val stateListener: (ConnectionSnapshot) -> Unit = { updateNotification(it) }
+    // PORTED from AuroLink (independently hit the same "gives up for good
+    // after a few scattered blips, even though every one of them actually
+    // recovered" symptom): without this, several separate EIO hiccups in a
+    // row -- each one individually reconnecting fine -- still share the same
+    // transportReconnectAttempts budget, since nothing ever resets it except
+    // a brand-new external handleStart(). It can run out purely from past
+    // successes, leaving a session that hits one more blip with no attempts
+    // left and no USB_ACCESSORY_ATTACHED coming to reset it externally.
+    // Resetting the moment a session actually goes STREAMING again gives
+    // every genuinely-recovered session a fresh retry budget of its own.
+    private val stateListener: (ConnectionSnapshot) -> Unit = {
+        updateNotification(it)
+        if (it.phase == ConnectionPhase.STREAMING) transportReconnectAttempts = 0
+    }
 
     // Shouldn't keep running (and showing a notification) indefinitely once
     // actually unplugged from the car -- 30s grace in case it's a brief
