@@ -1,5 +1,199 @@
 # Handoff
 
+## LATEST (2026-12-06) -- AA HOME key reverted (caused a full session bounce, confirmed live), new real-time logcat tooling, PR #26 now CI-green
+
+Live-tested the 2026-12-03 "AA exit forwards real AA key" change (PR #26)
+on the actual car. Owner: "its still crashing when i press exit on aa" ->
+"it already did lol, but it did come back. but like it stops, then loads,
+then stops for a few secs, and then loads and comes back."
+
+**Root-caused with a real-time logcat capture (new tooling, see below),
+not the uploaded CarAALink app log** -- the app log alone didn't have
+enough; `CarSession`/`UsbAccessoryConnection`/`AaSessionProbe` Android-Log
+tags matter for this, and the previous logs in this doc never captured a
+live AA-exit event with those visible.
+
+- **Confirmed: NOT a USB/transport-level drop.** `CarSession`,
+  `UsbAccessoryConnection`, `openAccessory`, `AdbTransport` -- zero hits in
+  the whole capture across the entire test window. The accessory
+  connection never dropped.
+- **Real cause: sending AA a real `KEYCODE_HOME` made gearhead fully end
+  and then auto-restart its own projection.** Gearhead's own
+  `GH.ConnLoggerV2` tag showed, every time: `PROJECTION_ENDED_BYEBYE_BY_CAR`
+  -> `FRAMER_READ_END_OF_STREAM` -> `USB_FD_CLOSED` ->
+  `FRAMER_WRITE_IO_EXCEPTION` -> `PROJECTION_ENDED_UNKNOWN` ->
+  `PROJECTION_END_BY_REQUEST_UNKNOWN` -> `PROJECTION_MODE_ENDED` (~2.2s),
+  then **`AaSessionProbe: start`** ~1.3s later with a full fresh TLS/SSL/
+  SDP/version-negotiation handshake (same event sequence as a cold start)
+  and `PROJECTION_START`/`PRIMARY_REGION_FIRST_CAR_ACTIVITY_RESUME` ~0.7s
+  after that. Total ~4.2s of disruption -- exactly "stops, loads, stops a
+  few secs, loads, comes back."
+- **Leading theory for *why* (not fully proven, flagging honestly)**: we're
+  a custom/unofficial AA head unit with no real "launcher" activity for
+  gearhead to land a HOME keypress on the way a real OEM unit's AAOS
+  launcher would -- so gearhead's own internal HOME handling has nowhere
+  sane to go and bounces the whole session instead. No direct confirmation
+  from any doc of this specific mechanism; filed as the most plausible
+  explanation given the evidence, not a confirmed root cause.
+- **Fix (pushed, CI green, PR #26 @ `a3f6b36`): stopped sending AA
+  `KEYCODE_HOME` entirely.** `CarSession.onKey()`'s HOME branch now just
+  calls `display.showHome()` directly (same as before any of this
+  session's AA-exit work) -- which already ends the AA session correctly
+  on our own side via the existing `showAaSurface()`'s `onSurface(null)` ->
+  `myProbe.stop()` path. `KEYCODE_BACK` forwarding to AA is UNCHANGED and
+  not implicated -- in-app back navigation, much lower risk, no evidence
+  it causes the same bounce (not yet separately live-tested either,
+  though).
+- **Owner clarified mid-session, don't re-break this**: "exit goes to
+  caraalink home, not car home" -- `display.showHome()` already means
+  CarAALink's own home tile screen (`CarHomePresentation`, the Android
+  Auto/Phone screen/Settings tiles), never the car's native/OEM UI. That
+  was never in question/never changed; flagging only because it came up.
+- **Also from the same uploaded app log** (before the live-logcat capture
+  existed): `MEDIA_STOP`/`VIDEO_FOCUS_REQUEST mode=2` fired cleanly ~14s
+  before an unrelated real `EIO` transport drop in that one log -- initial
+  read was "coincidental hardware EIO, not caused by the fix." **Owner
+  pushed back, correctly**: "I DIDNT TOUCH THE CABLE, IT DID THE SAME THING
+  TWICE" -- don't repeat the "cable/hardware" framing without real
+  evidence it's reproducible-without-disturbance; retracted. Once the
+  live-logcat capture above caught a clean repro with NO EIO/transport
+  involvement at all, this confirms the owner was right to push back: the
+  real cause was the HOME-key-induced gearhead bounce, not a hardware drop.
+
+**New tooling: real-time on-computer logcat capture, auto-reconnecting.**
+Old method (`adb shell nohup ... &`, on-device) was already known to
+silently die (see 2026-11-02 entry below). This time ran `adb logcat`
+**as a client process on the Mac** instead (`diagnostics/watch_logcat.sh`,
+new file, git-ignored dir) so Samsung's own background-process killer
+can't touch it -- but it still needs watching:
+- Wireless-debugging IP:port changes on every reconnect (already noted in
+  `claude/PROMPT-FOR-CLAUDE.md`) -- the plain `adb logcat` background
+  process died once anyway when the wireless link itself dropped (not an
+  on-device kill this time, the TCP-over-WiFi adb connection dropped).
+  `watch_logcat.sh` now loops `adb connect` + `wait-for-device` + `logcat`
+  forever, appending into the same file, so a dropped link resumes instead
+  of silently going dark.
+- **`-b all` (radio/events included) cannot keep up with real-time** --
+  it fell minutes behind live almost immediately once events buffer
+  volume hit it, making "grab the crash that just happened" impossible
+  (kept replaying backlog, never caught up). Switched to
+  **`-b main,system,crash`** (with `logcat -c` first) -- enough to catch
+  `CarSession`/`UsbAccessoryConnection`/`AaSessionProbe`/`FATAL`/gearhead's
+  own `GH.*` tags, stays caught up to real time. Use this combo first for
+  any future live capture, not `-b all`.
+- Caveat: this only sees real Android `Log.*` calls (tag-level), e.g.
+  `CarSession:`, `GH.ConnLoggerV2:`. It does NOT see the app's own
+  `[car-session]`/`[aa-session]`-prefixed `DiagnosticLogger` file lines --
+  those only exist in the app's own exported log file, never in raw
+  logcat. For a full picture, want BOTH: the app's own exported log
+  (protocol-level detail, PXC/CONFIG_CAPTURE/OPEN-CLSE) and a live logcat
+  capture (Android-tag crashes/gearhead's own lifecycle events) side by
+  side, like `aa-receiver-notes.md`'s historical captures already do.
+
+**PR management this session**: merged PR #25 (ghost-swipe touch-slop
+fix, was done+green, deleted its branch). Left PR #24 (adaptive bitrate,
+"not ready to merge" by its own notes) open and commented explaining why.
+**PR #24's code is NOT merged into `main` or into this branch** -- so
+`bitrateAdapt`/dead-zone logging does not exist in any build off
+`mirror-periodic-keyframe-refresh` (confirmed: zero `bitrateAdapt` hits in
+the 2026-12-06 app log, as expected). No new TV-lag data this session for
+that reason -- still waiting on a real drive with PR #24's code actually
+in the build before the dead-zone fix can be tuned from real numbers.
+Opened PR #26 for this session's AA-exit work.
+
+**Build note**: SABRENT JDK (`gradle-home/jdks/eclipse_adoptium-17-aarch64-os_x/jdk-17.0.20+8`)
+and Android SDK (`/Volumes/SABRENT/Applications/AndroidSDK`, already in
+`local.properties`) are both actually present/provisioned now -- a local
+`./gradlew assembleDebug` got as far as actually running (JDK resolved
+fine) before being killed (exit 137, user-initiated) this session, not
+confirmed to fully succeed yet. CI remains the default per standing
+project preference; local build is now plausible as a fallback if CI is
+ever down, but not proven end-to-end.
+
+## LATEST (2026-12-03, part 2) -- AA exit button rewired to AA's own HW key, NOT YET TESTED
+
+Picked back up the long-standing "Exit button on AA doesn't work" item
+(originally filed 2026-11-09 against `CarDisplay.kt`'s home-tile exit, see
+below). Owner clarified live what each exit control should actually do:
+
+- **The car's physical Home/Back key while in AA mode** should go through
+  AA itself, not around it. Removed the custom "⌂" overlay corner button
+  CarAALink drew on top of AA's own video (`AaCarPresentation.kt`) and
+  added `AaSessionProbe.sendKey(keycode)` -- sends a real `InputReport`
+  (`INPUT_MESSAGE_INPUT_REPORT`, 32769, same message `sendTouch()` already
+  uses) with its `button_event` field populated instead of `touch_event`.
+  Cited from mrmees/open-android-auto's `docs/channels/input.md` (GPL-3.0,
+  paraphrased facts only): `InputEventIndication` field 4 is a repeated
+  `ButtonEvent` (`keycode` uint32 field 1, `is_pressed` bool field 2,
+  `meta_state` uint32 field 3) -- the same mechanism a real head unit's own
+  hardware Home/Back buttons use. `CarSession.onKey()` now sends
+  `KEYCODE_BACK` to AA and leaves `CarDisplay` in AA mode (within-app back
+  navigation is AA's own call); `KEYCODE_HOME` goes to AA too but
+  `CarDisplay` switches to CarAALink's own home tile right away either way,
+  without waiting to see what AA does with it -- owner confirmed this is
+  the wanted split ("android auto exit goes to the home for caraalink").
+  **Honest gap, not fabricated**: the doc doesn't say whether AA's own
+  HOME/BACK keycodes actually exit its foreground app or just navigate
+  within it -- that's left to gearhead to decide, nothing here asserts an
+  effect beyond "sends the real key." Not live-tested yet.
+- **CarAALink's own home-tile exit button** (`CarHomePresentation`'s own
+  `onExit`, currently wired to `::showHome` -- a real no-op since you're
+  already home, the original 2026-11-09 complaint) is explicitly supposed
+  to mean something different: owner wants pressing it to make **the car
+  exit CarbitLink's own view/UI without ending the connection** -- i.e.
+  the head unit falls back to showing whatever EasyConn/CarbitLink shows
+  natively when nothing's being mirrored to it, while the USB
+  accessory/transport stays up. **Not implemented.** Checked
+  `docs/CarbitLink-Protocol.md` for any device-to-head-unit message that
+  means "stop showing my video, go back to your own idle screen, but keep
+  the session" -- nothing like that is documented, and per `claude.md`'s
+  hard rule this isn't something to guess at. Needs either a live USB
+  capture of the real CarbitLink app's own equivalent button (if it has
+  one) or confirmation there's no such lighter-weight message and the only
+  real option is dropping the data channel. Left as the pre-existing
+  no-op for now rather than invent a message.
+- Also found live, while re-checking the ACC-blip log analysis below with
+  the owner: the owner's phone flagged "unstable USB" around that kind of
+  event, but CarbitLink's own app connected fine at the same time -- see
+  the corrected framing in the entry right below, don't treat the
+  ACC-cycling theory as settled.
+
+## LATEST (2026-12-03) -- head-unit-side log pull, owner-corrected
+
+Analyzed a head-unit-side logcat pull (Bugjaeger export, `net.easyconn`/
+`EasyConn`/`ECSDK` tags, Jancar/Autochips platform -- confirmed 100%
+head-unit-side, no CarAALink/CarSession lines anywhere in it) covering a
+real session window, 15:41:47-15:42:58.
+
+- **ACC (ignition/accessory power) blip lined up with a USB_AOA transport
+  failure cascade in this one capture** (ACC State -> 0 at 15:41:59.390 ->
+  `EC_TRANSPORT_ANDORID_USB_AOA: remote read failed for transport, try
+  n=0..6` within under a second -> transport torn down -> ACC back to 1 at
+  15:42:01.367, a ~2s blip). **Owner's own read, not settled as the real
+  cause**: the phone itself flagged "unstable USB" around this kind of
+  event, but CarbitLink's own app connected fine when opened directly --
+  likely an Android-side USB health false-positive, not an actual
+  power-cycle-induced drop. Filed as an open lead only -- don't treat "ACC
+  cuts USB power" as confirmed.
+- **This capture's mirror stream ran over `EC_TRANSPORT_ANDROID_WIFI`, not
+  USB** (`ecTransportType = EC_TRANSPORT_ANDROID_WIFI` logged continuously
+  from 15:41:49 on). **Not representative -- normal use is USB-only**
+  (owner confirmed). Don't debug against this capture's transport-layer
+  behavior as if it were the normal path.
+- **New protocol surface, not yet in `docs/CarbitLink-Protocol.md`**: once
+  the WIFI mirror disconnects (`P2CSocket onDisconnect code=-1` at
+  15:42:22.300), the head unit starts a JmDNS instance advertising/querying
+  `{mac}@Carbit-245b._raop._tcp.local.` -- an AirPlay-shaped (`_raop._tcp`)
+  mDNS service name. Owner's guess, plausible: CarbitLink's wireless-
+  CarPlay-side discovery, not relevant to our Android/AA USB path. Noted
+  for completeness, not acted on.
+- **`openTransport() failed. Retry! rt is -5`**, logged once right after
+  USB_AOA reconnects post-blip (15:42:29.629). Specific native-lib error
+  code -- worth digging into if/when native `.so` tracing happens on this.
+  Not researched yet (owner: "good for you to research over").
+- Capture just ends because ACC went off again at 15:42:55.718 (car powered
+  down) -- not a bug, explains why the log stops there.
+
 ## LATEST (2026-11-09, part 2)
 
 **Merged (PR #23):** USB reconnect was giving up permanently on the

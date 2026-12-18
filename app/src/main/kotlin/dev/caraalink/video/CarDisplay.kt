@@ -214,7 +214,6 @@ class CarDisplay(
         val (wm, hm) = aaMargin
         return AaCarPresentation(
             context, display, w, h, wm, hm,
-            onExit = onExit,
             onSurface = { s -> aaOnSurface?.invoke(s) },
             onTouch = { pointers, actionIndex, action -> aaOnTouch?.invoke(pointers, actionIndex, action) },
         )

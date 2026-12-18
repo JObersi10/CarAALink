@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import dev.caraalink.MainActivity
@@ -64,8 +65,36 @@ class UsbLinkForegroundService : Service() {
     private var transportReconnectAttempts = 0
     private var transportReconnectRunnable: Runnable? = null
     private var stopping = false
+    // EXPERIMENTAL, not confirmed (2026-12-18): live logs show Android's own
+    // USB_ACCESSORY_ATTACHED broadcast -- which only fires on a genuine
+    // kernel-level re-enumeration, not something this app polls or invents
+    // -- redelivering every few seconds during a bad run, meaning the
+    // physical USB link itself is bouncing. We can't stop that, but each
+    // external re-attach was slamming openAccessory() again immediately,
+    // right as the still-settling link probably needed a real quiet window
+    // -- plausibly provoking the exact "redundant set_configuration() on an
+    // already-configured accessory" EIO cause already cited in AdbTransport.
+    // Detecting a churny run of re-attaches and backing off our own
+    // response to them (not Android's delivery of them, which we don't
+    // control) is a cheap, reversible thing to try; revert if it makes no
+    // measurable difference.
+    private val recentAttachTimestamps = ArrayDeque<Long>()
+    private var pendingChurnCooldown: Runnable? = null
 
-    private val stateListener: (ConnectionSnapshot) -> Unit = { updateNotification(it) }
+    // PORTED from AuroLink (independently hit the same "gives up for good
+    // after a few scattered blips, even though every one of them actually
+    // recovered" symptom): without this, several separate EIO hiccups in a
+    // row -- each one individually reconnecting fine -- still share the same
+    // transportReconnectAttempts budget, since nothing ever resets it except
+    // a brand-new external handleStart(). It can run out purely from past
+    // successes, leaving a session that hits one more blip with no attempts
+    // left and no USB_ACCESSORY_ATTACHED coming to reset it externally.
+    // Resetting the moment a session actually goes STREAMING again gives
+    // every genuinely-recovered session a fresh retry budget of its own.
+    private val stateListener: (ConnectionSnapshot) -> Unit = {
+        updateNotification(it)
+        if (it.phase == ConnectionPhase.STREAMING) transportReconnectAttempts = 0
+    }
 
     // Shouldn't keep running (and showing a notification) indefinitely once
     // actually unplugged from the car -- 30s grace in case it's a brief
@@ -150,8 +179,29 @@ class UsbLinkForegroundService : Service() {
         }
         if (started) {
             acquireWakeLock()
-            begin(accessory)
+            if (intent.action == ACTION_START_SESSION && isUsbAttachChurning()) {
+                Log.w(TAG, "handleStart: USB attach churn detected -- holding ${CHURN_COOLDOWN_MS}ms before reopening")
+                pendingChurnCooldown?.let { handler.removeCallbacks(it) }
+                val cooldown = Runnable {
+                    pendingChurnCooldown = null
+                    if (!stopping && pendingAccessory === accessory) begin(accessory)
+                }
+                pendingChurnCooldown = cooldown
+                handler.postDelayed(cooldown, CHURN_COOLDOWN_MS)
+            } else {
+                begin(accessory)
+            }
         }
+    }
+
+    /** True once several real USB_ACCESSORY_ATTACHED re-deliveries have landed close together. */
+    private fun isUsbAttachChurning(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        while (recentAttachTimestamps.isNotEmpty() && now - recentAttachTimestamps.first() > CHURN_WINDOW_MS) {
+            recentAttachTimestamps.removeFirst()
+        }
+        recentAttachTimestamps.addLast(now)
+        return recentAttachTimestamps.size >= CHURN_THRESHOLD
     }
 
     private fun beginSniffing(accessory: UsbAccessory) {
@@ -324,6 +374,33 @@ class UsbLinkForegroundService : Service() {
     private fun isTransportIoFailure(reason: String): Boolean =
         reason.contains("read failed", ignoreCase = true) || reason.contains("write failed", ignoreCase = true)
 
+    /**
+     * CONFIRMED LIVE (2026-12-18): Android mints a NEW [UsbAccessory] object
+     * on every physical re-enumeration, even for the same manufacturer/model
+     * -- UsbManager.openAccessory() then throws "does not match current
+     * accessory" if handed the stale object a retry runnable captured at
+     * schedule time. A reconnect scheduled after an EIO blip (which often
+     * coincides with the device briefly re-enumerating) was reusing exactly
+     * that stale reference. Re-querying UsbManager for the accessory that is
+     * ACTUALLY attached right now, by manufacturer+model, and updating
+     * [pendingAccessory] to it, is what makes the retry match what Android
+     * considers current. Falls back to the stale reference only if the
+     * accessory has genuinely vanished from the list (then openAccessory()
+     * fails with "no accessory attached", already handled downstream).
+     */
+    private fun freshestAccessory(stale: UsbAccessory): UsbAccessory {
+        val usbManager = getSystemService(UsbManager::class.java)
+        val current = usbManager.accessoryList?.firstOrNull {
+            it.manufacturer == stale.manufacturer && it.model == stale.model
+        }
+        if (current != null && current !== stale) {
+            Log.i(TAG, "freshestAccessory: UsbAccessory object changed on re-enumeration, using the current one")
+            pendingAccessory = current
+            return current
+        }
+        return current ?: stale
+    }
+
     private fun scheduleTransportReconnect() {
         val accessory = pendingAccessory ?: return
         if (transportReconnectAttempts >= MAX_TRANSPORT_RECONNECT_ATTEMPTS) {
@@ -331,12 +408,17 @@ class UsbLinkForegroundService : Service() {
             stopSelfCleanly()
             return
         }
+        // CONFIRMED LIVE (2026-12-06): a stale retry from an earlier EIO
+        // blip was never cancelled here, only overwritten in the field --
+        // its Handler callback stayed queued and fired later, tearing down
+        // a session that had since reconnected and was streaming fine.
+        transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectAttempts++
         val delayMs = TRANSPORT_RECONNECT_BASE_DELAY_MS * (1L shl (transportReconnectAttempts - 1))
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
         val runnable = Runnable {
             transportReconnectRunnable = null
-            if (!stopping) beginSession(accessory)
+            if (!stopping) beginSession(freshestAccessory(accessory))
         }
         transportReconnectRunnable = runnable
         handler.postDelayed(runnable, delayMs)
@@ -345,6 +427,8 @@ class UsbLinkForegroundService : Service() {
     private fun stopSelfCleanly() {
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        pendingChurnCooldown?.let { handler.removeCallbacks(it) }
+        pendingChurnCooldown = null
         session?.stop()
         session = null
         sniffer?.stop()
@@ -419,6 +503,10 @@ class UsbLinkForegroundService : Service() {
         private const val NOTIFICATION_ID_CAPTURE = 2
         private const val MAX_TRANSPORT_RECONNECT_ATTEMPTS = 4
         private const val TRANSPORT_RECONNECT_BASE_DELAY_MS = 2_000L
+        // EXPERIMENTAL (2026-12-18): see recentAttachTimestamps' comment.
+        private const val CHURN_WINDOW_MS = 15_000L
+        private const val CHURN_THRESHOLD = 3
+        private const val CHURN_COOLDOWN_MS = 3_000L
 
         const val ACTION_START_SNIFFER = "dev.caraalink.service.action.START_SNIFFER"
         const val ACTION_START_ADB_PROBE = "dev.caraalink.service.action.START_ADB_PROBE"
