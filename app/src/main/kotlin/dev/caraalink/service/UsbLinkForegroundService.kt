@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import dev.caraalink.MainActivity
@@ -64,6 +65,21 @@ class UsbLinkForegroundService : Service() {
     private var transportReconnectAttempts = 0
     private var transportReconnectRunnable: Runnable? = null
     private var stopping = false
+    // EXPERIMENTAL, not confirmed (2026-12-18): live logs show Android's own
+    // USB_ACCESSORY_ATTACHED broadcast -- which only fires on a genuine
+    // kernel-level re-enumeration, not something this app polls or invents
+    // -- redelivering every few seconds during a bad run, meaning the
+    // physical USB link itself is bouncing. We can't stop that, but each
+    // external re-attach was slamming openAccessory() again immediately,
+    // right as the still-settling link probably needed a real quiet window
+    // -- plausibly provoking the exact "redundant set_configuration() on an
+    // already-configured accessory" EIO cause already cited in AdbTransport.
+    // Detecting a churny run of re-attaches and backing off our own
+    // response to them (not Android's delivery of them, which we don't
+    // control) is a cheap, reversible thing to try; revert if it makes no
+    // measurable difference.
+    private val recentAttachTimestamps = ArrayDeque<Long>()
+    private var pendingChurnCooldown: Runnable? = null
 
     // PORTED from AuroLink (independently hit the same "gives up for good
     // after a few scattered blips, even though every one of them actually
@@ -163,8 +179,29 @@ class UsbLinkForegroundService : Service() {
         }
         if (started) {
             acquireWakeLock()
-            begin(accessory)
+            if (intent.action == ACTION_START_SESSION && isUsbAttachChurning()) {
+                Log.w(TAG, "handleStart: USB attach churn detected -- holding ${CHURN_COOLDOWN_MS}ms before reopening")
+                pendingChurnCooldown?.let { handler.removeCallbacks(it) }
+                val cooldown = Runnable {
+                    pendingChurnCooldown = null
+                    if (!stopping && pendingAccessory === accessory) begin(accessory)
+                }
+                pendingChurnCooldown = cooldown
+                handler.postDelayed(cooldown, CHURN_COOLDOWN_MS)
+            } else {
+                begin(accessory)
+            }
         }
+    }
+
+    /** True once several real USB_ACCESSORY_ATTACHED re-deliveries have landed close together. */
+    private fun isUsbAttachChurning(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        while (recentAttachTimestamps.isNotEmpty() && now - recentAttachTimestamps.first() > CHURN_WINDOW_MS) {
+            recentAttachTimestamps.removeFirst()
+        }
+        recentAttachTimestamps.addLast(now)
+        return recentAttachTimestamps.size >= CHURN_THRESHOLD
     }
 
     private fun beginSniffing(accessory: UsbAccessory) {
@@ -390,6 +427,8 @@ class UsbLinkForegroundService : Service() {
     private fun stopSelfCleanly() {
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        pendingChurnCooldown?.let { handler.removeCallbacks(it) }
+        pendingChurnCooldown = null
         session?.stop()
         session = null
         sniffer?.stop()
@@ -464,6 +503,10 @@ class UsbLinkForegroundService : Service() {
         private const val NOTIFICATION_ID_CAPTURE = 2
         private const val MAX_TRANSPORT_RECONNECT_ATTEMPTS = 4
         private const val TRANSPORT_RECONNECT_BASE_DELAY_MS = 2_000L
+        // EXPERIMENTAL (2026-12-18): see recentAttachTimestamps' comment.
+        private const val CHURN_WINDOW_MS = 15_000L
+        private const val CHURN_THRESHOLD = 3
+        private const val CHURN_COOLDOWN_MS = 3_000L
 
         const val ACTION_START_SNIFFER = "dev.caraalink.service.action.START_SNIFFER"
         const val ACTION_START_ADB_PROBE = "dev.caraalink.service.action.START_ADB_PROBE"
